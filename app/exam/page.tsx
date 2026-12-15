@@ -454,22 +454,30 @@ export default function OfficialExamChamberPage() {
         }
 
         const loadQuestionsFromCloud = async () => {
+            if (hasCached) {
+                try {
+                    const cachedTs = Number(localStorage.getItem("tka_bank_soal_cbt_ts") || "0");
+                    if (cachedTs > 0 && Date.now() - cachedTs < 5 * 60 * 1000) {
+                        return;
+                    }
+                } catch { }
+            }
             if (!hasCached) setIsLoadingQuestions(true);
             try {
-                const { data, error } = await supabase
-                    .from("tka_questions")
-                    .select("*")
-                    .order("subtes_code", { ascending: true })
-                    .order("no_soal", { ascending: true });
+                const res = await fetch("/api/tka-questions");
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const json = await res.json();
+                const data = json?.data;
 
-                if (!error && Array.isArray(data) && data.length > 0) {
+                if (Array.isArray(data) && data.length > 0) {
                     const normalized = data.map((q, idx) => normalizeQuestionItem(q, idx));
                     setAllQuestionsList(normalized);
                     preloadImages(normalized);
                     localStorage.setItem("tka_bank_soal_cbt", JSON.stringify(data));
+                    localStorage.setItem("tka_bank_soal_cbt_ts", String(Date.now()));
                 }
             } catch (err) {
-                console.error("Gagal memuat soal dari Supabase:", err);
+                console.error("Gagal memuat soal dari API cache:", err);
             } finally {
                 setIsLoadingQuestions(false);
             }
@@ -637,6 +645,49 @@ export default function OfficialExamChamberPage() {
         };
     }, [isInExam, isExamCompleted, isIntermission, recordViolation]);
 
+    const withRetry = useCallback(async <T,>(fn: () => Promise<T>, maxRetries = 3, baseDelayMs = 1500): Promise<T> => {
+        let lastError: any;
+        for (let attempt = 0; attempt < maxRetries; attempt++) {
+            try {
+                return await fn();
+            } catch (err) {
+                lastError = err;
+                if (attempt < maxRetries - 1) {
+                    await new Promise((resolve) => setTimeout(resolve, baseDelayMs * (attempt + 1)));
+                }
+            }
+        }
+        throw lastError;
+    }, []);
+
+    const syncDraftAnswersToCloud = useCallback(async () => {
+        if (isSubmittingRef.current || isExamCompleted || !studentSession?.phone) return;
+        let cleanPhone = String(studentSession.phone || "").replace(/\D/g, "").trim();
+        if (cleanPhone.startsWith("62")) cleanPhone = "0" + cleanPhone.slice(2);
+        if (!cleanPhone) return;
+
+        try {
+            await withRetry(async () => {
+                await supabase.from("tka_results").delete().eq("phone", cleanPhone);
+                const { error } = await supabase.from("tka_results").insert({
+                    phone: cleanPhone,
+                    student_name: studentSession?.name,
+                    school: studentSession?.school || "SMP / MTs",
+                    total_score: 0,
+                    bindo_score: 0,
+                    mtk_score: 0,
+                    predicate: "DRAFT",
+                    is_tuntas_kkm: false,
+                    violations: violationsRef.current,
+                    answers: { ...answersRef.current }
+                });
+                if (error) throw error;
+            }, 2, 1000);
+        } catch {
+            // Draft sync failure is non-fatal; answers remain safely in localStorage
+        }
+    }, [isExamCompleted, studentSession, withRetry]);
+
     const executeFinalSubmission = useCallback(async () => {
         isSubmittingRef.current = true;
         setShowViolationModal(false);
@@ -688,27 +739,9 @@ export default function OfficialExamChamberPage() {
 
         if (cleanPhone) {
             try {
-                // 1. Simpan skor desimal 2 angka di belakang koma & token rapor ke tka_students
-                const { error: stuErr } = await supabase.from("tka_students").upsert(
-                    {
-                        phone: cleanPhone,
-                        name: studentSession?.name,
-                        school: studentSession?.school || "SMP / MTs",
-                        grade: studentSession?.grade || "9",
-                        interest: studentSession?.interest || "Umum",
-                        status: "Selesai",
-                        violations: snapshotViolations,
-                        score: Number(computed.totalScore.toFixed(2)),
-                        bindo_score: Number(computed.bindoScore.toFixed(2)),
-                        mtk_score: Number(computed.mtkScore.toFixed(2)),
-                        waktu_selesai: finishTime,
-                        report_token: reportToken
-                    },
-                    { onConflict: "phone" }
-                );
-
-                if (stuErr) {
-                    const { error: stuErr2 } = await supabase.from("tka_students").upsert(
+                // 1. Simpan skor desimal 2 angka di belakang koma & token rapor ke tka_students (dengan retry)
+                await withRetry(async () => {
+                    const { error: stuErr } = await supabase.from("tka_students").upsert(
                         {
                             phone: cleanPhone,
                             name: studentSession?.name,
@@ -720,55 +753,79 @@ export default function OfficialExamChamberPage() {
                             score: Number(computed.totalScore.toFixed(2)),
                             bindo_score: Number(computed.bindoScore.toFixed(2)),
                             mtk_score: Number(computed.mtkScore.toFixed(2)),
-                            waktu_selesai: finishTime
+                            waktu_selesai: finishTime,
+                            report_token: reportToken
                         },
                         { onConflict: "phone" }
                     );
 
-                    if (stuErr2) {
-                        await supabase
-                            .from("tka_students")
-                            .update({
+                    if (stuErr) {
+                        const { error: stuErr2 } = await supabase.from("tka_students").upsert(
+                            {
+                                phone: cleanPhone,
+                                name: studentSession?.name,
+                                school: studentSession?.school || "SMP / MTs",
+                                grade: studentSession?.grade || "9",
+                                interest: studentSession?.interest || "Umum",
                                 status: "Selesai",
                                 violations: snapshotViolations,
-                                score: Math.round(computed.totalScore),
-                                bindo_score: Math.round(computed.bindoScore),
-                                mtk_score: Math.round(computed.mtkScore),
+                                score: Number(computed.totalScore.toFixed(2)),
+                                bindo_score: Number(computed.bindoScore.toFixed(2)),
+                                mtk_score: Number(computed.mtkScore.toFixed(2)),
                                 waktu_selesai: finishTime
-                            })
-                            .eq("phone", cleanPhone);
+                            },
+                            { onConflict: "phone" }
+                        );
+
+                        if (stuErr2) {
+                            const { error: stuErr3 } = await supabase
+                                .from("tka_students")
+                                .update({
+                                    status: "Selesai",
+                                    violations: snapshotViolations,
+                                    score: Math.round(computed.totalScore),
+                                    bindo_score: Math.round(computed.bindoScore),
+                                    mtk_score: Math.round(computed.mtkScore),
+                                    waktu_selesai: finishTime
+                                })
+                                .eq("phone", cleanPhone);
+                            if (stuErr3) throw stuErr3;
+                        }
                     }
-                }
+                }, 3, 1500);
 
-                // 2. Simpan rincian jawaban jsonb ke tka_results
-                await supabase.from("tka_results").delete().eq("phone", cleanPhone);
-                const { error: resErr } = await supabase.from("tka_results").insert({
-                    phone: cleanPhone,
-                    student_name: studentSession?.name,
-                    school: studentSession?.school || "SMP / MTs",
-                    total_score: Number(computed.totalScore.toFixed(2)),
-                    bindo_score: Number(computed.bindoScore.toFixed(2)),
-                    mtk_score: Number(computed.mtkScore.toFixed(2)),
-                    predicate: computed.predicate,
-                    is_tuntas_kkm: true,
-                    violations: snapshotViolations,
-                    answers: snapshotAnswers
-                });
-
-                if (resErr) {
-                    await supabase.from("tka_results").insert({
+                // 2. Simpan rincian jawaban jsonb ke tka_results (dengan retry)
+                await withRetry(async () => {
+                    await supabase.from("tka_results").delete().eq("phone", cleanPhone);
+                    const { error: resErr } = await supabase.from("tka_results").insert({
                         phone: cleanPhone,
                         student_name: studentSession?.name,
                         school: studentSession?.school || "SMP / MTs",
-                        total_score: Math.round(computed.totalScore),
-                        bindo_score: Math.round(computed.bindoScore),
-                        mtk_score: Math.round(computed.mtkScore),
+                        total_score: Number(computed.totalScore.toFixed(2)),
+                        bindo_score: Number(computed.bindoScore.toFixed(2)),
+                        mtk_score: Number(computed.mtkScore.toFixed(2)),
                         predicate: computed.predicate,
                         is_tuntas_kkm: true,
                         violations: snapshotViolations,
                         answers: snapshotAnswers
                     });
-                }
+
+                    if (resErr) {
+                        const { error: resErr2 } = await supabase.from("tka_results").insert({
+                            phone: cleanPhone,
+                            student_name: studentSession?.name,
+                            school: studentSession?.school || "SMP / MTs",
+                            total_score: Math.round(computed.totalScore),
+                            bindo_score: Math.round(computed.bindoScore),
+                            mtk_score: Math.round(computed.mtkScore),
+                            predicate: computed.predicate,
+                            is_tuntas_kkm: true,
+                            violations: snapshotViolations,
+                            answers: snapshotAnswers
+                        });
+                        if (resErr2) throw resErr2;
+                    }
+                }, 3, 1500);
             } catch (e) {
                 console.error("Gagal sinkronisasi skor ke Supabase:", e);
             }
@@ -776,16 +833,17 @@ export default function OfficialExamChamberPage() {
 
         setIsSubmittingScore(false);
         setIsExamCompleted(true);
-    }, [allQuestionsList, studentSession]);
+    }, [allQuestionsList, studentSession, withRetry]);
 
     const handleCompleteCurrentSubject = useCallback(() => {
         setShowSubtestConfirmModal(false);
         if (currentSubtestIndex < TKA_SMP_SUBJECTS.length - 1) {
+            syncDraftAnswersToCloud();
             setIsIntermission(true);
         } else {
             executeFinalSubmission();
         }
-    }, [currentSubtestIndex, executeFinalSubmission]);
+    }, [currentSubtestIndex, executeFinalSubmission, syncDraftAnswersToCloud]);
 
     const handleStartNextSubjectFromIntermission = () => {
         const nextIdx = currentSubtestIndex + 1;
@@ -804,7 +862,17 @@ export default function OfficialExamChamberPage() {
             setSubtestTimeLeft((prev) => {
                 if (prev <= 1) {
                     clearInterval(timer);
-                    handleCompleteCurrentSubject();
+                    if (currentSubtestIndex < TKA_SMP_SUBJECTS.length - 1) {
+                        handleCompleteCurrentSubject();
+                    } else {
+                        // Random jitter 0-12 detik sebelum auto-submit saat waktu habis agar tidak menembak DB serentak
+                        isSubmittingRef.current = true;
+                        setIsSubmittingScore(true);
+                        const jitterMs = Math.floor(Math.random() * 12000);
+                        setTimeout(() => {
+                            executeFinalSubmission();
+                        }, jitterMs);
+                    }
                     return 0;
                 }
                 return prev - 1;
@@ -812,7 +880,24 @@ export default function OfficialExamChamberPage() {
         }, 1000);
 
         return () => clearInterval(timer);
-    }, [isInExam, isExamCompleted, isIntermission, currentSubtestIndex, handleCompleteCurrentSubject]);
+    }, [isInExam, isExamCompleted, isIntermission, currentSubtestIndex, handleCompleteCurrentSubject, executeFinalSubmission]);
+
+    // Sinkronisasi jawaban otomatis tiap 3 menit + random jitter 0-30 detik per siswa
+    useEffect(() => {
+        if (!isInExam || isExamCompleted || isIntermission || isSubmittingRef.current) return;
+
+        let timeoutId: ReturnType<typeof setTimeout>;
+        const scheduleNextSync = () => {
+            const delayMs = 180000 + Math.floor(Math.random() * 30000);
+            timeoutId = setTimeout(async () => {
+                await syncDraftAnswersToCloud();
+                scheduleNextSync();
+            }, delayMs);
+        };
+
+        scheduleNextSync();
+        return () => clearTimeout(timeoutId);
+    }, [isInExam, isExamCompleted, isIntermission, syncDraftAnswersToCloud]);
 
     const handleSelectSingleOption = (optIdx: number) => {
         setAnswers((prev) => {

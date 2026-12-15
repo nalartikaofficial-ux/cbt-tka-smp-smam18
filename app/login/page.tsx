@@ -90,15 +90,15 @@ export default function StudentLoginPage() {
 
         const prefetchQuestions = async () => {
             try {
-                const { data, error } = await supabase
-                    .from("tka_questions")
-                    .select("*")
-                    .order("subtes_code", { ascending: true })
-                    .order("no_soal", { ascending: true });
+                const res = await fetch("/api/tka-questions");
+                if (!res.ok) return;
+                const json = await res.json();
+                const data = json?.data;
 
-                if (!error && Array.isArray(data) && data.length > 0 && typeof window !== "undefined") {
+                if (Array.isArray(data) && data.length > 0 && typeof window !== "undefined") {
                     localStorage.setItem("tka_bank_soal_cbt", JSON.stringify(data));
                     localStorage.setItem("tka_bank_soal", JSON.stringify(data));
+                    localStorage.setItem("tka_bank_soal_cbt_ts", String(Date.now()));
                 }
             } catch { }
         };
@@ -137,8 +137,12 @@ export default function StudentLoginPage() {
         try {
             // Jalankan pengecekan sesi, data nomor HP, dan pengecekan duplikat nama+sekolah secara paralel
             const [sessionRes, studentByPhoneRes, sameNameRes] = await Promise.all([
-                supabase.from("tka_sessions").select("*").eq("id", 1).single(),
-                supabase.from("tka_students").select("*").eq("phone", cleanPhone).maybeSingle(),
+                supabase.from("tka_sessions").select("status_akses, token_resmi").eq("id", 1).single(),
+                supabase
+                    .from("tka_students")
+                    .select("phone, name, status, violations, score, bindo_score, mtk_score")
+                    .eq("phone", cleanPhone)
+                    .maybeSingle(),
                 supabase
                     .from("tka_students")
                     .select("phone, name, school, status")

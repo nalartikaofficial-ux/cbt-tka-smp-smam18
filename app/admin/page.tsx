@@ -1,8 +1,9 @@
-﻿"use client";
+"use client";
 
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import SupabaseHealthMonitor from "@/components/SupabaseHealthMonitor";
 import {
     ShieldAlert,
     BookOpen,
@@ -342,6 +343,7 @@ export default function AdminGateAndHubPage() {
             </header>
 
             <div className="max-w-6xl w-full mx-auto p-3.5 sm:p-6 lg:p-8 space-y-6 sm:space-y-8 my-auto">
+                <SupabaseHealthMonitor />
                 <div className="text-left space-y-0.5 sm:space-y-1">
                     <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">Pilih Bilik Layanan</h1>
                     <p className="text-[11px] sm:text-xs text-slate-500">Pilih modul tugas Tryout TKA SMP yang ingin Anda kelola hari ini.</p>
